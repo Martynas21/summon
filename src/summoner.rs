@@ -5,28 +5,22 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-/// Per-app cycle state — remembers the AXUIElementRef pointer of the window
-/// we last raised. On the next press while the app is active we advance
-/// from that window; while inactive we re-raise it. The cursor lives in
-/// our own memory (not AX) because AX attribute reads lag our writes.
+/// Kept in our own memory rather than read back from AX, whose attribute
+/// reads lag our writes.
 struct AppCursor {
-    /// CGWindowID of the window we last raised. Stable across AX queries.
+    /// CGWindowID — stable across AX queries, unlike AXUIElementRef.
     last_window: Option<u32>,
     last_press: Instant,
 }
 
 pub struct Summoner {
     cursors: HashMap<String, AppCursor>,
-    /// The most recent hotkey we processed and when. Used to detect
-    /// "consecutive presses of the same hotkey". Pressing
     /// Ctrl+1 → Ctrl+2 → Ctrl+1 must NOT cycle.
     last_press: Option<(String, Instant)>,
-    /// Max gap between two same-hotkey presses for the second to count as
-    /// a cycle continuation.
+    /// Max gap between same-hotkey presses for the second to count as a cycle.
     cycle_window: Duration,
     hide_previous: bool,
-    /// `Some(d)` enables hold-to-minimize after `d`. `None` disables it and
-    /// keeps summon firing on key Press.
+    /// `None` disables hold-to-minimize; summon then fires on key press.
     hold_threshold: Option<Duration>,
 }
 
@@ -63,17 +57,8 @@ impl Summoner {
         let running = match app::find_running_filtered(ident, cmdline_filter) {
             Some(a) => a,
             None => {
-                // Fire-and-forget: `open` itself activates the app. Blocking
-                // here on launch_and_wait freezes the worker for up to 5s,
-                // causing every other hotkey press to queue behind it.
-                // The user's next press of this hotkey will be the cycle/focus
-                // path once the app is in runningApplications.
-                //
-                // When a cmdline_filter is set we still launch — but a fresh
-                // `open` will likely not produce a process matching the filter
-                // (those are typically spawned by Playwright/MCP, not the
-                // Launch Services route). Logged distinctly so users can spot
-                // the misconfiguration.
+                // Fire-and-forget: blocking on launch_and_wait (up to 5s) would
+                // queue every other hotkey press behind it.
                 if cmdline_filter.is_some() {
                     info!(ident, filter = ?cmdline_filter, "no PID matched cmdline filter; launching anyway");
                 } else {
@@ -87,8 +72,6 @@ impl Summoner {
         let pid = app::pid(&running);
         let resolved_bundle = app::bundle_id(&running).unwrap_or_default();
         let resolved_name = app::name(&running).unwrap_or_default();
-        // One NSWorkspace round-trip serves both was_active and the log
-        // field; the previous version called frontmostApplication twice.
         let frontmost_pid = app::frontmost_pid().unwrap_or(0);
         let was_active = frontmost_pid == pid;
         info!(
@@ -121,19 +104,15 @@ impl Summoner {
         let now = Instant::now();
         let cycle_window = self.cycle_window;
 
-        // "Cycle intent" = the immediately previous press was THIS same hotkey,
-        // within cycle_window. Pressing a different hotkey resets the chain,
-        // so Ctrl+1 → Ctrl+2 → Ctrl+1 returns the user to the same Ghostty
-        // window they last had focused, not the next one.
+        // Ctrl+1 → Ctrl+2 → Ctrl+1 must return to the same window, not cycle.
         let is_rapid = matches!(
             &self.last_press,
             Some((prev_ident, prev_time))
                 if prev_ident == ident && now.duration_since(*prev_time) <= cycle_window
         );
 
-        // Cursors keyed by resolved app identity (bundle id, name fallback)
-        // rather than the user's binding string. Two bindings to the same
-        // app share window-history.
+        // Keyed by resolved app, not binding string: two bindings to one app
+        // share window history.
         let key = cursor_key(&resolved_bundle, &resolved_name);
         let cursor_last = self.cursors.get(&key).and_then(|c| c.last_window);
         let last_idx = cursor_last
@@ -158,12 +137,9 @@ impl Summoner {
         let was_minimized = window::is_minimized(pick);
         let target_display = screen::window_display(pick);
 
-        // Same-app cycle: minimize the window we just advanced from. Without
-        // this, cycling within a multi-window app stacks visible windows on
-        // top of each other instead of swapping. Order: minimize prev BEFORE
-        // raising new pick to avoid pop-then-tuck flicker. The cross-app
-        // hide_previous block below does NOT cover this — it's gated on
-        // frontmost_pid != pid.
+        // Minimize the window we advanced from, before raising the pick:
+        // otherwise windows stack instead of swapping, and the order avoids
+        // pop-then-tuck flicker.
         if let Some(from) = cycle_from
             && self.hide_previous
             && from != idx
@@ -174,15 +150,9 @@ impl Summoner {
             }
         }
 
-        // hide_previous fires only when the *picked window* was minimized
-        // before this press — i.e. we are actually surfacing something
-        // hidden. Picking an already-visible window means the user is just
-        // switching focus and should keep typing without prev getting
-        // cleared. Scope is the picked window's display: minimizing on a
-        // display where the target isn't appearing would be pointless.
-        // Order: minimize prev BEFORE raising target to avoid pop-then-tuck
-        // flicker. Captured before taking the cursor mutable borrow below so
-        // we can also update the prev app's cursor.
+        // Only when surfacing a minimized window; picking a visible one is a
+        // plain focus switch. Minimize prev before raising target to avoid
+        // flicker.
         if was_minimized
             && !was_active
             && self.hide_previous
@@ -208,10 +178,8 @@ impl Summoner {
             } else if let Some(prev_app_el) = window::AppEl::for_pid(frontmost_pid) {
                 let prev_wins = window::windows(&prev_app_el);
                 let target_disp = target_display.unwrap();
-                // Topmost non-minimized window on the target's display = the
-                // user's last-active there. Captured BEFORE minimize so a
-                // future return restores that window rather than the stale
-                // cursor.
+                // Captured before minimizing so a later return restores the
+                // user's window rather than the stale cursor.
                 let user_active = prev_wins
                     .iter()
                     .find(|w| {
@@ -262,9 +230,7 @@ impl Summoner {
         cursor.last_press = now;
         self.last_press = Some((ident.to_string(), now));
 
-        // `window::title` is a synchronous AX IPC (~1-5ms). Only pay the
-        // cost when DEBUG logging is enabled; the info line below stays
-        // useful without the title field.
+        // window::title is a synchronous AX IPC; only pay for it under DEBUG.
         if tracing::enabled!(tracing::Level::DEBUG) {
             let picked_title = window::title(pick).unwrap_or_default();
             tracing::debug!(ident, picked = %picked_title, "picked window");
@@ -285,11 +251,9 @@ impl Summoner {
         Ok(())
     }
 
-    /// Minimize `ident`'s frontmost window **on the display the user is
-    /// working on**. No focus change, no activation, no cycle-state mutation.
-    /// No-op if the app isn't running, has no enumerable windows, or has
-    /// nothing visible on the active display — a hold must never reach across
-    /// to a window the user can't see.
+    /// No focus change, no activation, no cycle-state mutation. No-op when
+    /// the app has nothing visible on the active display: a hold must never
+    /// reach a window the user can't see.
     pub fn minimize_on_active_display(
         &mut self,
         ident: &str,
@@ -354,27 +318,10 @@ fn cycle_anchor<W>(
     }
 }
 
-/// Pick which window to raise/focus.
-///
-/// Non-cycling priority, applied in order:
-///   1. Visible window on the active display — user pressed there and
-///      this app is already visible there; just focus it.
-///   2. Cursor's last-raised (`last_idx`) IF on active display — preserves
-///      the user's history on this monitor. Critical when hide_previous
-///      has minimized multiple windows of the target app on this display:
-///      enumeration order would pick arbitrarily; cursor remembers which
-///      one was actually theirs.
-///   3. Any minimized window on the active display — fresh fallback when
-///      no cursor history points here (e.g. user pressed on B, target is
-///      min'd on B, but they've never summoned it before).
-///   4. Cursor's last-raised on any other display — target is fully absent
-///      from active display; restore it where it was.
-///   5. First visible window anywhere — no cursor, target not on active
-///      display, but visible somewhere.
-///   6. Index 0 — last-resort fallback.
-///
-/// Cycle (`cycle_from`) bypasses priority and advances through ALL windows
-/// (minimized picks get unminimized by the caller).
+/// The cursor outranks "any minimized window on the active display" because
+/// hide_previous can leave several of the app's windows minimized there and
+/// only the cursor knows which was the user's. A cycle (`cycle_from`)
+/// bypasses the priority chain and advances through ALL windows.
 fn pick_window_idx<W>(
     wins: &[W],
     last_idx: Option<usize>,
@@ -403,13 +350,8 @@ fn pick_window_idx<W>(
         .unwrap_or(0)
 }
 
-/// Frontmost non-minimized window on the active display, or None when the app
-/// has nothing visible there.
-///
-/// Hold-to-minimize uses this instead of "window 0": enumeration order spans
-/// every display, so the positional front window is often on another monitor.
-/// None means "do nothing" — either this display's window is already minimized
-/// or the app isn't here at all, and in both cases the user sees no change.
+/// Not "window 0": enumeration spans every display, so the positional front
+/// window is often on another monitor.
 fn pick_minimize_idx<W>(
     wins: &[W],
     is_minimized: impl Fn(&W) -> bool,
@@ -424,12 +366,9 @@ fn cursor_key(bundle_id: &str, name: &str) -> String {
 }
 
 fn derive_cycle_window(configured_ms: u64) -> Duration {
-    // 0 = "use the sensible default" (1500ms). Any positive value overrides.
     Duration::from_millis(if configured_ms == 0 { 1500 } else { configured_ms })
 }
 
-/// 0 means "disabled — fire summon on press, ignore release". Any positive
-/// value enables hold detection at that millisecond threshold.
 fn derive_hold_threshold(configured_ms: u64) -> Option<Duration> {
     (configured_ms != 0).then(|| Duration::from_millis(configured_ms))
 }
@@ -566,16 +505,12 @@ mod tests {
 
     #[test]
     fn visible_on_active_display_beats_cursor() {
-        // Cursor points at index 2 (also on active), but index 1 is the
-        // first visible window on the active display.
         let wins = [(true, true), (false, true), (false, true)];
         assert_eq!(pick(&wins, Some(2), None), 1);
     }
 
     #[test]
     fn cursor_on_active_display_beats_minimized_on_active() {
-        // No visible window on active; cursor (minimized, on active) wins
-        // over the earlier minimized-on-active candidate.
         let wins = [(true, true), (true, true), (false, false)];
         assert_eq!(pick(&wins, Some(1), None), 1);
     }
@@ -588,8 +523,6 @@ mod tests {
 
     #[test]
     fn cursor_off_active_display_beats_any_visible() {
-        // Nothing on the active display at all; restore the cursor's window
-        // where it was rather than the first visible one.
         let wins = [(false, false), (true, false)];
         assert_eq!(pick(&wins, Some(1), None), 1);
     }

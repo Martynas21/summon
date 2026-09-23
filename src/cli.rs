@@ -13,9 +13,9 @@ pub struct Cli {
 pub enum Cmd {
     /// Run the daemon in the foreground (logs to stderr).
     Run,
-    /// Install the autostart entry (LaunchAgent on macOS, Task Scheduler on Windows).
+    /// Install the LaunchAgent so the daemon starts at login.
     Install,
-    /// Remove the autostart entry.
+    /// Remove the LaunchAgent.
     Uninstall,
     /// Re-read the config file in the running daemon.
     Reload,

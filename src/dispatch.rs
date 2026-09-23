@@ -44,26 +44,20 @@ fn main_queue() -> *mut c_void {
     (&raw const DISPATCH_MAIN_Q) as *mut c_void
 }
 
-/// Schedule `work` on the main thread. `ctx` is passed verbatim; caller
-/// owns its lifecycle (typically `Box::into_raw` + `Box::from_raw` inside
-/// the handler).
+/// Caller owns `ctx`'s lifecycle.
 pub unsafe fn async_to_main(ctx: *mut c_void, work: extern "C" fn(*mut c_void)) {
     unsafe { dispatch_async_f(main_queue(), ctx, work) };
 }
 
-/// Schedule `work` on the main queue after `ms` milliseconds. Same context
-/// ownership rules as `async_to_main`.
 pub unsafe fn after_main_ms(ms: u64, ctx: *mut c_void, work: extern "C" fn(*mut c_void)) {
     let ms_clamped = ms.min(i64::MAX as u64 / 1_000_000);
     let when = unsafe { dispatch_time(DISPATCH_TIME_NOW, (ms_clamped as i64) * 1_000_000) };
     unsafe { dispatch_after_f(when, main_queue(), ctx, work) };
 }
 
-/// Install a libdispatch signal source on the main queue. The default
-/// signal disposition must be set to SIG_IGN beforehand so the kernel
-/// doesn't terminate (or interrupt) the process before the source fires —
-/// signal sources observe via kqueue, independent of the disposition.
-/// The created source is intentionally leaked (lives for process lifetime).
+/// Set the signal to SIG_IGN first: sources observe via kqueue regardless of
+/// disposition, but the default disposition would kill the process before
+/// the source fires. The source is leaked for the process lifetime.
 pub fn install_signal_handler(signum: c_int, handler: extern "C" fn(*mut c_void)) {
     unsafe {
         let source = dispatch_source_create(

@@ -6,9 +6,7 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// Apps that own the desktop/shell experience and must never be minimized
-/// by hide_previous. On macOS that's Finder — minimizing it tucks away the
-/// desktop itself.
+/// Minimizing Finder tucks away the desktop itself.
 pub fn is_persistent_shell(bundle_id: &str, _name: &str) -> bool {
     bundle_id == "com.apple.finder"
 }
@@ -18,17 +16,12 @@ pub fn looks_like_bundle_id(s: &str) -> bool {
     s.contains('.') && !s.chars().any(char::is_whitespace)
 }
 
-/// Try bundle-id match first (if it looks like one), then localized-name fallback.
 pub fn find_running(ident: &str) -> Option<Retained<NSRunningApplication>> {
     find_running_filtered(ident, None)
 }
 
-/// Same as `find_running` but with an optional argv substring filter. When
-/// `Some`, only PIDs whose argv contains the substring qualify — used to
-/// disambiguate multiple processes sharing one bundle id (Playwright Chrome
-/// vs the user's regular Chrome, Electron-based apps sharing
-/// `com.electron.*`, etc.). When `None`, behaviour is identical to the
-/// unfiltered lookup.
+/// `cmdline_filter` picks between PIDs sharing a bundle id (Playwright's
+/// Chrome vs the user's, Electron apps sharing `com.electron.*`).
 pub fn find_running_filtered(
     ident: &str,
     cmdline_filter: Option<&str>,
@@ -49,10 +42,7 @@ pub fn find_by_bundle_id_filtered(
     bid: &str,
     cmdline_filter: Option<&str>,
 ) -> Option<Retained<NSRunningApplication>> {
-    // System-side filtered lookup beats iterating all running apps. O(1) vs
-    // O(N) over the runningApplications array. Returns matches across all
-    // instances (Chrome can have several PIDs); pick the first that passes
-    // the optional argv filter.
+    // O(1) system-side lookup vs iterating runningApplications.
     let ns = NSString::from_str(bid);
     let arr = unsafe { NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns) };
     let n = arr.count();
@@ -113,9 +103,6 @@ where
     None
 }
 
-/// Launch (or just activate) app via `/usr/bin/open`. Bundle id → `-b`,
-/// display name → `-a`. Returns once `open` exits (it's fast; spawns and
-/// returns).
 pub fn launch(ident: &str) -> Result<()> {
     let mut cmd = Command::new("/usr/bin/open");
     if looks_like_bundle_id(ident) {
@@ -132,7 +119,6 @@ pub fn launch(ident: &str) -> Result<()> {
     Ok(())
 }
 
-/// Launch + poll until the app appears in runningApplications, or timeout.
 pub fn launch_and_wait(
     ident: &str,
     timeout: Duration,
@@ -158,7 +144,6 @@ pub fn launch_and_wait_filtered(
     }
 }
 
-/// Un-hide (Cmd+H) if currently hidden.
 pub fn ensure_visible(app: &NSRunningApplication) {
     unsafe {
         if app.isHidden() {
@@ -167,12 +152,8 @@ pub fn ensure_visible(app: &NSRunningApplication) {
     }
 }
 
-/// Bring app forward; macOS handles Space-switching per Mission Control settings.
-///
-/// NSApplicationActivateAllWindows (1<<0) is deliberately NOT set: it raises
-/// the app's windows on every display, undoing the active-display scoping the
-/// caller did when picking a window. Default activation surfaces only the
-/// main/key window, which `window::focus` has already pointed at the pick.
+/// NSApplicationActivateAllWindows is deliberately not set: it raises the
+/// app's windows on every display, undoing the caller's active-display pick.
 pub fn activate(app: &NSRunningApplication) {
     // NSApplicationActivateIgnoringOtherApps (1<<1)
     let opts = NSApplicationActivationOptions(2);
@@ -185,24 +166,17 @@ pub fn pid(app: &NSRunningApplication) -> i32 {
     unsafe { app.processIdentifier() }
 }
 
-/// Hide app (Cmd+H equivalent). All windows go away; app stays running.
-/// Returns the API's bool result so callers can log/trace it.
+/// Cmd+H equivalent.
 pub fn hide(app: &NSRunningApplication) -> bool {
     unsafe { app.hide() }
 }
 
-/// Look up the NSRunningApplication for a given pid.
 pub fn for_pid(pid: i32) -> Option<Retained<NSRunningApplication>> {
     unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
 }
 
-/// PID of whichever app currently has the frontmost window. Callers needing
-/// "is this app active" should compare this against the app's PID directly,
-/// reusing a single `frontmost_pid()` call rather than making two ObjC
-/// round-trips per press.
-///
-/// Note: `NSRunningApplication.isActive()` is KVO-driven from the main
-/// runloop and can be stale on worker threads — always go through this.
+/// Use this rather than `NSRunningApplication.isActive()`, which is
+/// KVO-driven from the main runloop and can be stale.
 pub fn frontmost_pid() -> Option<i32> {
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     unsafe { ws.frontmostApplication() }.map(|a| unsafe { a.processIdentifier() })
@@ -216,10 +190,7 @@ pub fn name(app: &NSRunningApplication) -> Option<String> {
     unsafe { app.localizedName() }.map(|ns| ns.to_string())
 }
 
-/// Returns (identifier, display_name) for all running apps that have a
-/// localized name — a reliable proxy for user-visible apps without needing
-/// the NSApplicationActivationPolicy type. Sorted by display name,
-/// deduplicated by identifier.
+/// Having a localized name is the proxy for "user-visible app".
 pub fn list_running_apps() -> Vec<(String, String)> {
     let workspace = unsafe { NSWorkspace::sharedWorkspace() };
     let apps = unsafe { workspace.runningApplications() };

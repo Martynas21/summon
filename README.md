@@ -57,7 +57,7 @@ See [`examples/config.toml`](examples/config.toml) for a starter.
 
 ```toml
 [settings]
-cycle_reset_ms = 0       # Reset cycle cursor after N ms idle. 0 = never.
+cycle_reset_ms = 0       # Max gap between presses that still cycles. 0 = default (1500).
 hold_threshold_ms = 0    # Hold a hotkey ≥N ms to minimize the app's
                          # frontmost window (no focus change). 0 = disabled.
                          # Recommended: 200.

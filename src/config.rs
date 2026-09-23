@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Top-level config file shape.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Config {
     #[serde(default)]
@@ -14,17 +13,15 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Settings {
-    /// Reset cycle cursor after this many ms of inactivity. 0 = never reset.
+    /// Max gap between same-hotkey presses that still cycles. 0 = default (1500).
     #[serde(default)]
     pub cycle_reset_ms: u64,
-    /// Hide previously-frontmost app (Cmd+H equivalent) when switching to a
-    /// different app via summon. Skipped when cycling within the same app
-    /// and when the frontmost is Finder.
+    /// Minimize the previous app's windows on the target display when
+    /// switching apps. Finder is exempt.
     #[serde(default = "default_hide_previous")]
     pub hide_previous: bool,
-    /// Hold any hotkey this many ms (no key release) to minimize the bound
-    /// app's frontmost window. 0 disables hold detection and restores
-    /// zero-latency summon on key press.
+    /// Hold a hotkey this long to minimize instead of summon. 0 disables it
+    /// and summon fires on key press.
     #[serde(default = "default_hold_threshold_ms")]
     pub hold_threshold_ms: u64,
 }
@@ -42,8 +39,6 @@ impl Default for Settings {
     }
 }
 
-/// Binding value supports either a bare string (app identifier) or a table form
-/// for future extensibility (launch_args, working dir, etc.).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum BindingValue {
@@ -56,10 +51,8 @@ pub struct BindingFull {
     pub app: String,
     #[serde(default)]
     pub launch_args: Vec<String>,
-    /// Disambiguates multiple PIDs of the same bundle id (e.g. user's Chrome
-    /// vs Playwright/MCP Chrome with `--user-data-dir=...mcp-chrome-*`).
-    /// Substring match against any argv element of each candidate PID;
-    /// `None` keeps the legacy "first PID wins" behaviour.
+    /// argv substring, to pick one of several PIDs sharing a bundle id
+    /// (e.g. Playwright's Chrome via `--user-data-dir=...mcp-chrome-*`).
     #[serde(default)]
     pub cmdline_contains: Option<String>,
 }
@@ -85,7 +78,6 @@ impl BindingValue {
     }
 }
 
-/// A normalised, validated binding map: hotkey-spec → app identifier.
 #[derive(Debug, Clone)]
 pub struct ParsedConfig {
     pub settings: Settings,
@@ -122,14 +114,12 @@ impl Modifiers {
     }
 }
 
-/// Load + parse a config file. Returns `ParsedConfig`.
 pub fn load(path: &Path) -> Result<ParsedConfig> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading config {}", path.display()))?;
     parse_str(&raw)
 }
 
-/// Parse + validate from a string.
 pub fn parse_str(src: &str) -> Result<ParsedConfig> {
     let cfg: Config = toml::from_str(src).context("invalid TOML")?;
     let mut parsed = Vec::with_capacity(cfg.bindings.len());
@@ -189,8 +179,6 @@ pub fn parse_hotkey(s: &str) -> Result<HotkeySpec> {
     })
 }
 
-/// Normalise a key string to its canonical name. Accepts a-z, 0-9, F1-F20, and
-/// a handful of named keys. Returns the canonical lowercase form.
 fn normalise_key(s: &str) -> Option<String> {
     let lower = s.to_ascii_lowercase();
     if lower.len() == 1 && (lower.chars().next().unwrap().is_ascii_alphanumeric()) {
@@ -371,9 +359,7 @@ mod tests {
 
     #[test]
     fn duplicate_hotkey_after_normalisation_passes() {
-        // "ctrl+1" and "control+1" are equivalent — but the HashMap keys differ,
-        // so the TOML layer accepts both and our duplicate check sees them as one
-        // HotkeySpec collision.
+        // Distinct TOML keys, same HotkeySpec after normalisation.
         let src = r#"
             [bindings]
             "ctrl+1" = "A"

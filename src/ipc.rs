@@ -1,7 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 
-/// Read the PID file and return the pid of the running daemon (if any).
 pub fn running_pid() -> Result<u32> {
     running_pid_at(&crate::paths::pid_file()?)
 }
@@ -19,7 +18,6 @@ fn running_pid_at(path: &Path) -> Result<u32> {
     Ok(pid)
 }
 
-/// Send a stop signal to the running daemon.
 pub fn stop() -> Result<()> {
     let pid = running_pid()?;
     _stop(pid)?;
@@ -33,9 +31,7 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
-/// Send reload signal silently — for use inside the TUI.
-/// Returns Ok(true) if a running daemon was found and signalled,
-/// Ok(false) if no daemon was running.
+/// For the TUI: Ok(false) rather than an error when no daemon is running.
 pub fn reload_quiet() -> Result<bool> {
     match running_pid() {
         Ok(pid) => {
@@ -46,9 +42,7 @@ pub fn reload_quiet() -> Result<bool> {
     }
 }
 
-/// Send a reload signal to the running daemon.
-/// Validates the config first so the user sees parse errors immediately
-/// (the daemon would have failed silently and kept the old config).
+/// Validates the config first: the daemon would fail silently and keep the old one.
 pub fn reload() -> Result<()> {
     let cfg_path = crate::paths::config_file()?;
     match crate::config::load(&cfg_path) {
@@ -66,7 +60,6 @@ pub fn reload() -> Result<()> {
     Ok(())
 }
 
-/// Path to the running daemon's PID file (always returned, even if file absent).
 pub fn pid_file_path() -> Result<PathBuf> {
     crate::paths::pid_file()
 }
@@ -119,8 +112,7 @@ mod tests {
 
     #[test]
     fn running_pid_rejects_dead_process_as_stale() {
-        // Far above any real pid limit, but still a positive i32 so the
-        // liveness check targets a single (nonexistent) process.
+        // Above any real pid, still a valid i32.
         let (_dir, path) = write_pid_file("99999999");
         let err = running_pid_at(&path).unwrap_err().to_string();
         assert!(err.contains("stale pid file"), "got: {err}");

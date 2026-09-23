@@ -26,8 +26,6 @@ impl CycleState {
         }
     }
 
-    /// Advance the cursor for `app`. Returns the next index, modulo `window_count`.
-    /// Resets to 0 if more than `reset_after` has elapsed since the last press.
     pub fn advance(&mut self, app: &str, window_count: usize) -> usize {
         if window_count == 0 {
             return 0;
@@ -49,15 +47,12 @@ impl CycleState {
         entry.cursor
     }
 
-    /// Peek the current cursor without advancing.
     pub fn current(&self, app: &str) -> usize {
         self.entries.get(app).map(|e| e.cursor).unwrap_or(0)
     }
 
-    /// Read (and refresh timestamp on) the current cursor for `app`, clamped to
-    /// the current `window_count`. Used when the app was not the frontmost app
-    /// at press time: we want to re-raise the most recently summoned window,
-    /// not advance to the next one.
+    /// For when the app wasn't frontmost: re-raise the last summoned window
+    /// rather than advance.
     pub fn touch(&mut self, app: &str, window_count: usize) -> usize {
         if window_count == 0 {
             return 0;
@@ -77,7 +72,6 @@ impl CycleState {
         entry.cursor
     }
 
-    /// Reset the cursor for one app (e.g. after the app quits).
     pub fn reset(&mut self, app: &str) {
         self.entries.remove(app);
     }

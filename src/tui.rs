@@ -213,7 +213,6 @@ fn handle_browse_bindings(app: &mut App, key: KeyCode) -> Result<bool> {
             app.pane = Pane::Apps;
             app.status = None;
         }
-        // Edit hotkey of selected binding
         KeyCode::Char('e') | KeyCode::Enter => {
             if let Some(idx) = app.binding_state.selected() {
                 if let Some((hotkey, _)) = app.bindings.get(idx) {
@@ -248,7 +247,6 @@ fn handle_browse_bindings(app: &mut App, key: KeyCode) -> Result<bool> {
 }
 
 fn handle_browse_apps(app: &mut App, key: KeyCode) -> Result<bool> {
-    // Search input takes priority when active.
     if app.search_active {
         match key {
             KeyCode::Esc => {
@@ -278,9 +276,7 @@ fn handle_browse_apps(app: &mut App, key: KeyCode) -> Result<bool> {
         KeyCode::Up | KeyCode::Char('k') => app.navigate_up(),
         KeyCode::Down | KeyCode::Char('j') => app.navigate_down(),
         KeyCode::Char('/') => app.search_active = true,
-        // Assign selected app to the currently highlighted binding on the left.
         KeyCode::Enter => assign_selected_app(app),
-        // Cancel: go back to bindings pane (remove placeholder if new-binding flow).
         KeyCode::Tab | KeyCode::Esc => cancel_app_selection(app),
         KeyCode::Char('r') => apply_refresh(app, list_platform_apps()),
         KeyCode::Char('q') => {
@@ -302,7 +298,6 @@ fn assign_selected_app(app: &mut App) {
     };
     let ident = (*ident).clone();
 
-    // Which binding to update: the one highlighted on the left pane.
     let Some(binding_idx) = app.binding_state.selected() else {
         app.status = Some("No binding selected on the left — navigate there first.".into());
         return;
@@ -320,8 +315,6 @@ fn assign_selected_app(app: &mut App) {
 }
 
 fn cancel_app_selection(app: &mut App) {
-    // If a new binding was being created (hotkey entered, awaiting app), remove
-    // the placeholder so the user doesn't end up with a dangling "—" entry.
     if let Some(hotkey) = app.pending_hotkey.take() {
         app.bindings.retain(|(k, _)| k != &hotkey);
         if app.bindings.is_empty() {
@@ -368,7 +361,6 @@ fn handle_input_hotkey(app: &mut App, key: KeyCode) {
                     }
 
                     if app.hotkey_is_new {
-                        // Add a placeholder binding and switch to the apps pane.
                         app.bindings.push((buf.clone(), String::from("—")));
                         app.bindings.sort_by(|a, b| a.0.cmp(&b.0));
                         if let Some(pos) = app.bindings.iter().position(|(k, _)| k == &buf) {
@@ -377,18 +369,17 @@ fn handle_input_hotkey(app: &mut App, key: KeyCode) {
                         app.pending_hotkey = Some(buf);
                         app.pane = Pane::Apps;
                         app.status = None;
-                    } else if let Some(idx) = app.hotkey_edit_idx {
-                        // Update the existing binding's hotkey in-place.
-                        if idx < app.bindings.len() {
-                            let old = app.bindings[idx].0.clone();
-                            app.bindings[idx].0 = buf.clone();
-                            app.bindings.sort_by(|a, b| a.0.cmp(&b.0));
-                            if let Some(pos) = app.bindings.iter().position(|(k, _)| k == &buf) {
-                                app.binding_state.select(Some(pos));
-                            }
-                            app.dirty = true;
-                            app.status = Some(format!("Hotkey updated: {old} → {buf}"));
+                    } else if let Some(idx) = app.hotkey_edit_idx
+                        && idx < app.bindings.len()
+                    {
+                        let old = app.bindings[idx].0.clone();
+                        app.bindings[idx].0 = buf.clone();
+                        app.bindings.sort_by(|a, b| a.0.cmp(&b.0));
+                        if let Some(pos) = app.bindings.iter().position(|(k, _)| k == &buf) {
+                            app.binding_state.select(Some(pos));
                         }
+                        app.dirty = true;
+                        app.status = Some(format!("Hotkey updated: {old} → {buf}"));
                     }
 
                     app.mode = Mode::Browse;
@@ -508,7 +499,6 @@ fn render_bindings(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 ident.clone()
             };
-            // Dim placeholder entries that haven't been assigned an app yet.
             let style = if ident == "—" {
                 Style::default().fg(Color::DarkGray)
             } else {
@@ -622,7 +612,6 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             )
         }
         Mode::Browse if app.pane == Pane::Apps => {
-            // Show contextual guidance when in the apps pane.
             if let Some(hotkey) = &app.pending_hotkey {
                 (
                     format!(" New binding '{hotkey}' — pick an app, then press Enter"),
@@ -687,8 +676,7 @@ fn list_platform_apps() -> Vec<(String, String)> {
     crate::app::list_running_apps()
 }
 
-/// Replace the app list and reset the surrounding browse state. Split out from
-/// the `r` key handler so it is testable without enumerating real running apps.
+/// Split from the `r` handler so tests don't enumerate real running apps.
 fn apply_refresh(app: &mut App, apps: Vec<(String, String)>) {
     app.running_apps = apps;
     app.search_buf.clear();
@@ -1047,7 +1035,6 @@ mod tests {
     #[test]
     fn cancelling_new_binding_removes_placeholder() {
         let mut app = sample_app();
-        // Full new-binding flow: n → type ctrl+3 → Enter → Esc in apps pane.
         handle_browse(&mut app, KeyCode::Char('n')).unwrap();
         for c in "ctrl+3".chars() {
             handle_input_hotkey(&mut app, KeyCode::Char(c));

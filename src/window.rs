@@ -10,9 +10,8 @@ use accessibility_sys::{
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use std::ffi::c_void;
 
-// Private but stable since macOS 10.x — used by yabai, Hammerspoon, Rectangle,
-// skhd. Maps an AXUIElement to its CGWindowID, which is the only identifier
-// that is stable across AX queries (AXUIElementRef pointers are not).
+// Private but stable (yabai, Hammerspoon, Rectangle use it). CGWindowID is
+// the only identifier stable across AX queries; AXUIElementRef is not.
 unsafe extern "C" {
     fn _AXUIElementGetWindow(element: AXUIElementRef, window_id: *mut u32) -> AXError;
 }
@@ -48,9 +47,7 @@ impl Drop for AppEl {
 pub struct WindowEl(AXUIElementRef);
 
 impl WindowEl {
-    /// Stable cross-press identifier. Reads the underlying CGWindowID via the
-    /// private `_AXUIElementGetWindow`. Returns None on the rare app that
-    /// refuses the call (we fall back to picking window 0 in that case).
+    /// None on the rare app that refuses the call.
     pub fn window_id(&self) -> Option<u32> {
         let mut id: u32 = 0;
         let err = unsafe { _AXUIElementGetWindow(self.0, &mut id) };
@@ -68,9 +65,8 @@ impl Drop for WindowEl {
     }
 }
 
-/// Enumerate windows of the app. Filters non-standard subroles when at least
-/// one standard window exists (so background apps with only palettes still
-/// surface).
+/// Non-standard subroles are dropped unless that would leave nothing
+/// (background apps with only palettes).
 pub fn windows(app: &AppEl) -> Vec<WindowEl> {
     let all = copy_windows(app.0);
     if all.is_empty() {
@@ -160,21 +156,16 @@ pub fn is_minimized(window: &WindowEl) -> bool {
     copy_bool_attr(window.0, kAXMinimizedAttribute)
 }
 
-/// Native fullscreen — the window occupies its own Space. Such windows are
-/// absent from `kAXWindowsAttribute` while another Space is active, and
-/// macOS rejects `kAXMinimizedAttribute` on them.
-///
-/// "AXFullScreen" has no `accessibility_sys` constant; it is the same
-/// private-but-stable string AltTab, yabai and Hammerspoon read.
+/// Fullscreen windows live on their own Space: absent from
+/// `kAXWindowsAttribute` while another Space is active, and macOS rejects
+/// minimize on them. "AXFullScreen" has no `accessibility_sys` constant.
 pub fn is_fullscreen(window: &WindowEl) -> bool {
     copy_bool_attr(window.0, AX_FULLSCREEN_ATTRIBUTE)
 }
 
 const AX_FULLSCREEN_ATTRIBUTE: &str = "AXFullScreen";
 
-/// Returns the AX error code (0 = success) — callers log it, because macOS
-/// rejects minimize on fullscreen windows and silently ignoring that made
-/// the daemon claim minimizes it never performed.
+/// macOS rejects this on fullscreen windows; callers log the error.
 pub fn unminimize(window: &WindowEl) -> AXError {
     set_minimized(window, false)
 }
@@ -195,10 +186,8 @@ fn set_minimized(window: &WindowEl, minimized: bool) -> AXError {
     }
 }
 
-/// Set the app's AXHidden attribute. App-level equivalent of Cmd+H but
-/// instant (no miniaturize animation), and goes through AX so it works on
-/// the currently-active app where NSRunningApplication.hide() returns NO.
-/// Returns the AX error code (0 = success) so callers can log it.
+/// AX-level Cmd+H: instant, and works on the active app where
+/// `NSRunningApplication.hide()` returns NO.
 pub fn set_app_hidden(app: &AppEl, hidden: bool) -> AXError {
     let attr = cfstr(kAXHiddenAttribute);
     unsafe {
@@ -211,8 +200,7 @@ pub fn set_app_hidden(app: &AppEl, hidden: bool) -> AXError {
     }
 }
 
-/// Raise within the app's window stack. On a window whose Space is not the
-/// active one this is what triggers the Space switch.
+/// On a window on another Space this is what triggers the Space switch.
 pub fn raise(window: &WindowEl) -> AXError {
     let action = cfstr(kAXRaiseAction);
     unsafe { AXUIElementPerformAction(window.0, action.as_concrete_TypeRef()) }
@@ -222,17 +210,14 @@ pub fn title(window: &WindowEl) -> Option<String> {
     copy_string_attr(window.0, kAXTitleAttribute)
 }
 
-/// AX position+size of a window, packed into a CGRect in Quartz (top-left
-/// origin) coordinates — the same coord space `CGDisplay::bounds` returns,
-/// so callers can do containment tests directly without flipping.
+/// Quartz coordinates, same space as `CGDisplay::bounds`.
 pub fn frame(window: &WindowEl) -> Option<CGRect> {
     let pos = copy_ax_point(window.0, kAXPositionAttribute)?;
     let size = copy_ax_size(window.0, kAXSizeAttribute)?;
     Some(CGRect::new(&pos, &size))
 }
 
-/// Frontmost focused window of an app (kAXFocusedWindow). None when the
-/// app has no focused window (background-only apps, or transient state).
+/// None for background-only apps or mid-transition.
 pub fn focused_window(app: &AppEl) -> Option<WindowEl> {
     let attr = cfstr(kAXFocusedWindowAttribute);
     let mut value: CFTypeRef = ptr::null();
@@ -291,10 +276,8 @@ fn copy_ax_size(el: AXUIElementRef, key: &str) -> Option<CGSize> {
     if ok { Some(s) } else { None }
 }
 
-/// Mark window as the app's main+focused window. Required when the app is
-/// already foreground — AXRaise on its own doesn't change which window
-/// the OS treats as the app's main one, so focus snaps back.
-/// Returns the (main, focused) AX error codes.
+/// AXRaise alone doesn't change the app's main window, so when the app is
+/// already frontmost focus would snap back.
 pub fn focus(window: &WindowEl) -> (AXError, AXError) {
     unsafe {
         let main = cfstr(kAXMainAttribute);

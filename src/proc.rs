@@ -1,8 +1,5 @@
-//! Per-PID argv lookup via `sysctl(KERN_PROCARGS2)`.
-//!
-//! Same mechanism used by `ps`/`procinfo`. Cheap (one syscall, ~1ms even for
-//! processes with large environments), and works without elevated privileges
-//! for processes owned by the same uid.
+//! Per-PID argv via `sysctl(KERN_PROCARGS2)`, the same mechanism `ps` uses.
+//! One syscall; no privileges needed for same-uid processes.
 
 use libc::{c_int, c_void, sysctl, CTL_KERN};
 
@@ -10,14 +7,8 @@ use libc::{c_int, c_void, sysctl, CTL_KERN};
 const KERN_ARGMAX: c_int = 8;
 const KERN_PROCARGS2: c_int = 49;
 
-/// Returns the argv (argv[0]..argv[argc-1]) of `pid`, or `None` if the kernel
-/// rejects the read (process gone, EPERM across uid boundaries, etc.).
-///
-/// The kernel layout returned by `KERN_PROCARGS2`:
-///   `[i32 argc][exec_path\0][padding\0...][argv[0]\0]...[argv[argc-1]\0][env...]`
-/// We deliberately stop after argv and ignore env strings — environments can
-/// be megabytes (Chrome) and the caller only ever wants a substring match
-/// against command-line flags.
+/// Layout: `[i32 argc][exec_path\0][padding\0...][argv[0]\0]...[env...]`.
+/// Env is skipped: it can be megabytes (Chrome) and callers only match argv.
 pub fn argv_for_pid(pid: i32) -> Option<Vec<String>> {
     let argmax = kern_argmax()?;
     let mut buf: Vec<u8> = vec![0u8; argmax];
@@ -71,7 +62,6 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     }
     let argc = argc as usize;
     let mut pos = 4usize;
-    // Skip exec_path (null-terminated) then any zero-padding before argv[0].
     while pos < buf.len() && buf[pos] != 0 {
         pos += 1;
     }
@@ -96,9 +86,7 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     Some(argv)
 }
 
-/// `true` if any argv element of `pid` contains `needle`. Convenience wrapper
-/// — returns `false` when argv lookup fails (treat unreadable processes as
-/// non-matches rather than aborting the whole enumeration).
+/// Unreadable processes count as non-matches.
 pub fn cmdline_contains(pid: i32, needle: &str) -> bool {
     argv_for_pid(pid)
         .map(|argv| argv.iter().any(|a| a.contains(needle)))
@@ -123,8 +111,7 @@ mod tests {
 
     #[test]
     fn argv_for_self_includes_known_arg() {
-        // The test binary's argv[0] is something cargo-y; not portable to
-        // assert. But the call must succeed.
+        // argv[0] is cargo-specific; only assert the call succeeds.
         let pid = std::process::id() as i32;
         let argv = argv_for_pid(pid).expect("self argv");
         assert!(!argv.is_empty());

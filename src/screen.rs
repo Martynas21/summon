@@ -1,13 +1,5 @@
-//! Per-display detection.
-//!
-//! "Active display" is the screen the user is currently working on. Used to
-//! scope hide_previous (only minimize prev frontmost windows on the display
-//! the target window is being summoned to) and to disambiguate visible-window
-//! picks when the user's cursor history doesn't determine one.
-//!
-//! Coordinates: Quartz (top-left origin, y grows down). Matches the space
-//! returned by AX position attributes and `CGDisplay::bounds`, so window
-//! frames and display bounds compare directly without flipping.
+//! Quartz coordinates throughout (top-left origin): AX position attributes
+//! and `CGDisplay::bounds` share that space, so no flipping when comparing.
 
 use core_graphics::display::{CGDisplay, CGDirectDisplayID};
 use core_graphics::event::CGEvent;
@@ -18,19 +10,15 @@ use crate::{app, window};
 
 pub type DisplayId = CGDirectDisplayID;
 
-/// The display the user is currently "on" — defined as the display
-/// containing the frontmost app's focused window. Falls back to the display
-/// under the mouse cursor when no app has a focused window (e.g. only the
-/// Finder desktop is focused). Last-resort fallback is the main display.
+/// Falls back to the mouse when no app has a focused window (e.g. only the
+/// desktop is focused).
 pub fn active_display() -> DisplayId {
     focused_window_display()
         .or_else(mouse_display)
         .unwrap_or_else(|| CGDisplay::main().id)
 }
 
-/// Display containing the centre of `win`'s frame. None when AX refuses to
-/// hand back the window's position/size, or the centre lies outside every
-/// active display.
+/// Display containing the centre of the window's frame.
 pub fn window_display(win: &window::WindowEl) -> Option<DisplayId> {
     let frame = window::frame(win)?;
     display_for_point(centre(frame))

@@ -51,14 +51,14 @@ Summoner::summon(ident)   src/summoner.rs
         │   1. find_running (bundle-id first, name fallback)
         │   2. ensure_visible (un-hide)
         │   3. AX windows() filtered to standard subrole when possible
-        │   4. cycle decision: is_rapid = (prev_press.same_ident && within cycle_window)
+        │   4. cycle decision: cycle_anchor (rapid same-hotkey repeat, or app already frontmost)
         │   5. minimize previous frontmost (if hide_previous && switching apps)
         │   6. unminimize → focus → raise → activate
 ```
 
 ## Key invariants
 
-- **`Summoner::summon` is the only path that mutates cycle state.** Two signals mean "cycle" (`cycle_anchor`): a rapid repeat of the same hotkey (anchor = cursor), or the app already being frontmost with its AX-focused window visible on the active display (anchor = that window, since the user may have clicked their way there). `Ctrl+1 → Ctrl+2 → Ctrl+1` does NOT cycle: the previous press was a different hotkey and the app isn't frontmost, so it returns to the last raised window. A minimized focused window never anchors — that's the hold-to-minimize "press to restore" path.
+- **`Summoner::summon` is the only path that mutates cycle state.** Cycle intent (`cycle_anchor`) is either a rapid repeat of the same hotkey (anchor = cursor) or the app already being frontmost with its focused window visible on the active display (anchor = that window). `Ctrl+1 → Ctrl+2 → Ctrl+1` does NOT cycle; it returns to the last raised window. A minimized focused window never anchors, so a press after hold-to-minimize restores it.
 - **Order of operations in `summon` matters.** Minimize the previous frontmost *before* raising the target, otherwise the transition flickers.
 - **App-not-running path is fire-and-forget.** Blocking on `launch_and_wait` (up to 5s) freezes subsequent hotkey presses. The first press launches; the second press does the cycle/focus work.
 - **Window identity = CGWindowID, not `AXUIElementRef`.** AX pointers are not stable across queries. `_AXUIElementGetWindow` is a private-but-stable symbol; see `src/window.rs`.

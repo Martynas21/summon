@@ -13,23 +13,18 @@ struct State {
     summoner: Summoner,
     registry: HotkeyRegistry,
     cfg_path: PathBuf,
-    /// Hotkey ids currently in their Press→(Release|threshold) window, each
-    /// tagged with the sequence number of the press that opened it. Empty when
-    /// hold-to-minimize is disabled. Entries are removed by whichever of the
-    /// release handler or the threshold timer wins; the other branch no-ops.
+    /// Hotkey id → seq of the press between Press and (Release | hold timer).
+    /// Whichever handler runs first removes the entry; the other no-ops.
     pending_holds: std::collections::HashMap<u32, u32>,
-    /// Monotonic press counter. `dispatch_after` can't be cancelled, so a
-    /// timer from an earlier press stays in flight and would otherwise consume
-    /// a later press's entry — minimizing when the user meant to summon.
-    /// The seq lets that stale timer recognise itself and no-op.
+    /// `dispatch_after` can't be cancelled, so a timer from an earlier press
+    /// needs a way to recognise itself as stale and no-op.
     hold_seq: u32,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 
-/// Lock the global daemon state, recovering from a poisoned mutex (a prior
-/// handler panicked mid-update; the state is still structurally valid).
-/// `None` only before STATE is initialized.
+/// A poisoned mutex means a handler panicked; the state is still
+/// structurally valid, so recover rather than propagate.
 fn lock_state() -> Option<std::sync::MutexGuard<'static, State>> {
     let guard = match STATE.get()?.lock() {
         Ok(g) => g,
@@ -41,10 +36,7 @@ fn lock_state() -> Option<std::sync::MutexGuard<'static, State>> {
     Some(guard)
 }
 
-/// Pack a hotkey id and press sequence number into the single context
-/// pointer the dispatch/timer plumbing carries (a 64-bit pointer), so
-/// hold timers stay allocation-free while still identifying which press
-/// scheduled them.
+/// Both fit in the one context pointer, so hold timers stay allocation-free.
 fn pack_hold_ctx(id: u32, seq: u32) -> *mut std::ffi::c_void {
     (((seq as u64) << 32) | id as u64) as usize as *mut std::ffi::c_void
 }
@@ -55,8 +47,7 @@ fn unpack_hold_ctx(ctx: *mut std::ffi::c_void) -> (u32, u32) {
     (v as u32, (v >> 32) as u32)
 }
 
-/// Owned copies of the binding fields, so the registry borrow ends before
-/// the caller borrows the summoner mutably.
+/// Owned copies, so the registry borrow ends before the summoner is borrowed mutably.
 fn binding_for(state: &State, id: u32) -> Option<(String, Option<String>)> {
     state
         .registry
@@ -123,8 +114,7 @@ pub fn run() -> Result<()> {
         install_signal_sources();
         spawn_hotkey_forwarder();
 
-        // Block main thread on NSApp.run — pumps Carbon hotkey events,
-        // dispatches signal sources, runs blocks posted to the main queue.
+        // NSApp.run pumps Carbon hotkey events, signal sources and main-queue blocks.
         run_nsapp();
     }
     cleanup_pid_file();
@@ -171,10 +161,7 @@ fn run_nsapp() {
     }
 }
 
-/// Bridge global-hotkey's crossbeam channel onto the main queue/pump. The
-/// thread does a blocking `recv` — no polling, no wakeups when idle. Press
-/// and Release events are routed to separate main-thread handlers so the
-/// hold detector can run without bit-packing state into the context pointer.
+/// Bridges global-hotkey's channel onto the main queue. Blocking `recv`, no polling.
 fn spawn_hotkey_forwarder() {
     use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
@@ -185,9 +172,7 @@ fn spawn_hotkey_forwarder() {
             loop {
                 match receiver.recv() {
                     Ok(event) => {
-                        // Embed the u32 hotkey id directly in the context
-                        // pointer (always 64-bit on both platforms). Avoids a
-                        // per-event heap alloc on the forwarder thread.
+                        // The id lives in the pointer itself: no per-event heap alloc.
                         let ctx = event.id as usize as *mut std::ffi::c_void;
                         match event.state {
                             HotKeyState::Pressed => unsafe {
@@ -226,8 +211,7 @@ extern "C" fn on_hotkey_press_main(ctx: *mut std::ffi::c_void) {
         }
         Some(d) => {
             if state.pending_holds.contains_key(&id) {
-                // Auto-repeat from the OS. The first press is still in flight;
-                // ignore the duplicate so we don't reschedule a second timer.
+                // OS auto-repeat; the first press is still in flight.
                 return;
             }
             let seq = state.hold_seq.wrapping_add(1);
@@ -250,9 +234,7 @@ extern "C" fn on_hotkey_release_main(ctx: *mut std::ffi::c_void) {
         // Timer already fired (or hold disabled — release wasn't tracked).
         return;
     };
-    // The in-flight timer isn't cancelled — dispatch_after can't be. Removing
-    // the entry above is what disarms it: on_hold_fire sees the cleared (or
-    // re-tagged) entry and no-ops instead.
+    // dispatch_after can't be cancelled; removing the entry is what disarms it.
     let Some((ident, filter)) = binding_for(&state, id) else {
         warn!(id, "unmapped hotkey release");
         return;
@@ -268,10 +250,8 @@ extern "C" fn on_hold_fire(ctx: *mut std::ffi::c_void) {
     let Some(mut state) = lock_state() else {
         return;
     };
-    // Only the press that scheduled this timer may act on it. A mismatch means
-    // that press was released (or reload cleared the map) and a later press
-    // opened the current window — minimizing then would swallow the summon the
-    // user asked for.
+    // A seq mismatch means this press was released and a later one owns the
+    // entry; minimizing now would swallow that summon.
     if state.pending_holds.get(&id) != Some(&seq) {
         return;
     }
@@ -289,7 +269,6 @@ extern "C" fn on_hold_fire(ctx: *mut std::ffi::c_void) {
     }
 }
 
-/// Re-read the config and swap in the new bindings/settings.
 fn apply_reload(state: &mut State) {
     let cfg_path = state.cfg_path.clone();
     match crate::config::load(&cfg_path) {
@@ -299,10 +278,7 @@ fn apply_reload(state: &mut State) {
                 error!("re-registering hotkeys after reload: {e:#}");
             }
             state.summoner.reconfigure(&new_cfg);
-            // Hotkey ids are assigned by global-hotkey at register time, so
-            // post-reload they may map to different bindings. Discard any
-            // in-flight hold state — pending timers fired afterwards will
-            // find nothing and no-op.
+            // Hotkey ids are reassigned at register time; in-flight holds no longer map.
             state.pending_holds.clear();
             info!(bindings = new_cfg.bindings.len(), "reload complete");
         }
@@ -310,10 +286,7 @@ fn apply_reload(state: &mut State) {
     }
 }
 
-/// Set SIGHUP/SIGTERM/SIGINT to SIG_IGN so default disposition can't
-/// terminate the daemon, then attach a libdispatch signal source per
-/// signal. Sources observe via kqueue regardless of disposition; handlers
-/// run on the main queue, serialized with hotkey handlers.
+/// SIG_IGN first: see `dispatch::install_signal_handler`.
 fn install_signal_sources() {
     unsafe {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);

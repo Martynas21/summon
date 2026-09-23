@@ -45,22 +45,14 @@ pub fn install() -> Result<()> {
     Ok(())
 }
 
-/// `summon _grant` entry point. Spawned by launchd via a temporary plist,
-/// so its parent is launchd (not Ghostty) and `request_trust(true)` fires
-/// the TCC modal instead of being short-circuited by parent attribution.
-///
-/// Single-shot: checks once and exits. Writes the result to a status file
-/// the install loop reads, then re-bootstraps for the next check. We must
-/// check from a fresh process each time because TCC's "is trusted" answer
-/// is cached for the lifetime of the calling process at the first call.
+/// `summon _grant`. Spawned by launchd so the TCC modal is attributed to
+/// launchd rather than the terminal, which would short-circuit it.
 pub fn grant() -> Result<()> {
     let _ = std::fs::remove_file(GRANT_STATUS_PATH);
 
     let trusted = {
         let trusted_now = crate::permissions::is_trusted();
-        // Fire the modal exactly once across the install's polling loop.
-        // The sentinel prevents subsequent helper invocations from
-        // re-popping it after the user has dismissed but before they grant.
+        // The sentinel stops later helper invocations re-popping the modal.
         if !trusted_now && !std::path::Path::new(GRANT_PROMPTED_PATH).exists() {
             let _ = crate::permissions::request_trust();
             let _ = std::fs::write(GRANT_PROMPTED_PATH, "");
@@ -74,9 +66,7 @@ pub fn grant() -> Result<()> {
     Ok(())
 }
 
-/// Loop bootstrapping the `_grant` helper until it reports trusted, or we
-/// time out. Each iteration is a fresh launchd-spawned process so TCC's
-/// per-process trust cache doesn't mask grants made mid-loop.
+/// Re-bootstraps `_grant` on every poll: TCC caches the trust answer per process.
 fn prompt_for_grant_via_launchd(binary: &Path) -> Result<()> {
     let _ = std::fs::remove_file(GRANT_STATUS_PATH);
     let _ = std::fs::remove_file(GRANT_PROMPTED_PATH);
@@ -122,8 +112,6 @@ fn prompt_for_grant_via_launchd(binary: &Path) -> Result<()> {
     }
 }
 
-/// Bootstrap a one-shot `_grant` helper, wait for it to write its status
-/// file (typically <1s), then bootout. Returns the helper's outcome.
 fn run_grant_helper(plist_path: &Path) -> Result<String> {
     let _ = std::fs::remove_file(GRANT_STATUS_PATH);
     let _ = bootout(plist_path);
@@ -200,9 +188,8 @@ fn bootstrap(plist_path: &Path) -> Result<()> {
 
 fn bootout(plist_path: &Path) -> Result<()> {
     let domain = format!("gui/{}", unsafe { libc::getuid() });
-    // Silence stderr: pre-install bootout always errors (errno 5) when
-    // nothing is loaded, which is the common case. Real failures still
-    // surface via the non-zero exit status.
+    // bootout errors (errno 5) whenever nothing is loaded, the common case;
+    // real failures still surface via the exit status.
     let status = Command::new("/bin/launchctl")
         .arg("bootout")
         .arg(&domain)
@@ -251,7 +238,6 @@ fn escape_xml(p: &Path) -> String {
         .replace('>', "&gt;")
 }
 
-/// Test helper (and useful for `summon status` later): expected plist path.
 #[allow(dead_code)]
 pub fn plist_path() -> Result<PathBuf> {
     crate::paths::launch_agent_plist()
