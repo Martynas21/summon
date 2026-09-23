@@ -18,8 +18,8 @@ struct AppCursor {
 pub struct Summoner {
     cursors: HashMap<String, AppCursor>,
     /// The most recent hotkey we processed and when. Used to detect
-    /// "consecutive presses of the same hotkey" — only those count as cycle
-    /// intent. Pressing Ctrl+1 → Ctrl+2 → Ctrl+1 must NOT cycle.
+    /// "consecutive presses of the same hotkey". Pressing
+    /// Ctrl+1 → Ctrl+2 → Ctrl+1 must NOT cycle.
     last_press: Option<(String, Instant)>,
     /// Max gap between two same-hotkey presses for the second to count as
     /// a cycle continuation.
@@ -139,14 +139,20 @@ impl Summoner {
         let last_idx = cursor_last
             .and_then(|id| wins.iter().position(|w| w.window_id() == Some(id)));
 
+        let focused_idx = if was_active {
+            window::focused_window(&app_el)
+                .and_then(|w| w.window_id())
+                .and_then(|id| wins.iter().position(|w| w.window_id() == Some(id)))
+        } else {
+            None
+        };
+
         let active = screen::active_display();
-        let idx = pick_window_idx(
-            &wins,
-            last_idx,
-            is_rapid,
-            |w| window::is_minimized(w),
-            |w| screen::window_display(w) == Some(active),
-        );
+        let is_minimized = |w: &window::WindowEl| window::is_minimized(w);
+        let on_active = |w: &window::WindowEl| screen::window_display(w) == Some(active);
+        let cycle_from =
+            cycle_anchor(&wins, last_idx, is_rapid, focused_idx, is_minimized, on_active);
+        let idx = pick_window_idx(&wins, last_idx, cycle_from, is_minimized, on_active);
 
         let pick = &wins[idx];
         let was_minimized = window::is_minimized(pick);
@@ -158,13 +164,11 @@ impl Summoner {
         // raising new pick to avoid pop-then-tuck flicker. The cross-app
         // hide_previous block below does NOT cover this — it's gated on
         // frontmost_pid != pid.
-        if is_rapid
+        if let Some(from) = cycle_from
             && self.hide_previous
-            && wins.len() > 1
-            && last_idx.is_some()
-            && last_idx != Some(idx)
+            && from != idx
         {
-            let prev_win = &wins[last_idx.unwrap()];
+            let prev_win = &wins[from];
             if !window::is_minimized(prev_win) {
                 window::minimize(prev_win);
             }
@@ -271,6 +275,8 @@ impl Summoner {
             total = wins.len(),
             was_active,
             is_rapid,
+            focused_idx = ?focused_idx,
+            cycle_from = ?cycle_from,
             was_minimized,
             target_display = ?target_display,
             had_last = last_idx.is_some(),
@@ -331,6 +337,23 @@ impl Summoner {
 
 }
 
+fn cycle_anchor<W>(
+    wins: &[W],
+    last_idx: Option<usize>,
+    is_rapid: bool,
+    focused_idx: Option<usize>,
+    is_minimized: impl Fn(&W) -> bool,
+    on_active_display: impl Fn(&W) -> bool,
+) -> Option<usize> {
+    let active_focus =
+        focused_idx.filter(|&i| !is_minimized(&wins[i]) && on_active_display(&wins[i]));
+    if is_rapid {
+        last_idx.or(active_focus)
+    } else {
+        active_focus
+    }
+}
+
 /// Pick which window to raise/focus.
 ///
 /// Non-cycling priority, applied in order:
@@ -350,17 +373,19 @@ impl Summoner {
 ///      display, but visible somewhere.
 ///   6. Index 0 — last-resort fallback.
 ///
-/// Cycle (`is_rapid` same hotkey) bypasses priority and advances the cursor
-/// through ALL windows (minimized picks get unminimized by the caller).
+/// Cycle (`cycle_from`) bypasses priority and advances through ALL windows
+/// (minimized picks get unminimized by the caller).
 fn pick_window_idx<W>(
     wins: &[W],
     last_idx: Option<usize>,
-    is_rapid: bool,
+    cycle_from: Option<usize>,
     is_minimized: impl Fn(&W) -> bool,
     on_active_display: impl Fn(&W) -> bool,
 ) -> usize {
-    if is_rapid && last_idx.is_some() && wins.len() > 1 {
-        return (last_idx.unwrap() + 1) % wins.len();
+    if let Some(from) = cycle_from
+        && wins.len() > 1
+    {
+        return (from + 1) % wins.len();
     }
     let on_active_visible = wins
         .iter()
@@ -459,30 +484,84 @@ mod tests {
         assert_eq!(cursor_key("", ""), "");
     }
 
+    // --- cycle_anchor ---
+
+    /// Windows modelled as (is_minimized, on_active_display) tuples.
+    fn anchor(
+        wins: &[(bool, bool)],
+        last_idx: Option<usize>,
+        is_rapid: bool,
+        focused_idx: Option<usize>,
+    ) -> Option<usize> {
+        cycle_anchor(wins, last_idx, is_rapid, focused_idx, |w| w.0, |w| w.1)
+    }
+
+    #[test]
+    fn focused_window_on_active_display_anchors_cycle_without_rapid_press() {
+        let wins = [(false, true), (false, true)];
+        assert_eq!(anchor(&wins, Some(0), false, Some(1)), Some(1));
+    }
+
+    #[test]
+    fn rapid_press_anchors_on_cursor_over_focused_window() {
+        let wins = [(false, true), (false, true)];
+        assert_eq!(anchor(&wins, Some(0), true, Some(1)), Some(0));
+    }
+
+    #[test]
+    fn rapid_press_without_cursor_anchors_on_focused_window() {
+        let wins = [(false, true), (false, true)];
+        assert_eq!(anchor(&wins, None, true, Some(1)), Some(1));
+    }
+
+    #[test]
+    fn no_anchor_when_neither_rapid_nor_focused() {
+        let wins = [(false, true), (false, true)];
+        assert_eq!(anchor(&wins, Some(0), false, None), None);
+    }
+
+    #[test]
+    fn minimized_focused_window_does_not_anchor_cycle() {
+        let wins = [(true, true), (false, false)];
+        assert_eq!(anchor(&wins, Some(0), false, Some(0)), None);
+    }
+
+    #[test]
+    fn focused_window_on_other_display_does_not_anchor_cycle() {
+        let wins = [(false, false), (false, true)];
+        assert_eq!(anchor(&wins, None, false, Some(0)), None);
+    }
+
     // --- pick_window_idx ---
 
     /// Windows modelled as (is_minimized, on_active_display) tuples.
-    fn pick(wins: &[(bool, bool)], last_idx: Option<usize>, is_rapid: bool) -> usize {
-        pick_window_idx(wins, last_idx, is_rapid, |w| w.0, |w| w.1)
+    fn pick(wins: &[(bool, bool)], last_idx: Option<usize>, cycle_from: Option<usize>) -> usize {
+        pick_window_idx(wins, last_idx, cycle_from, |w| w.0, |w| w.1)
     }
 
     #[test]
-    fn rapid_cycle_advances_past_cursor_and_wraps() {
+    fn cycle_advances_past_anchor_and_wraps() {
         let wins = [(false, true), (false, true), (false, true)];
-        assert_eq!(pick(&wins, Some(0), true), 1);
-        assert_eq!(pick(&wins, Some(2), true), 0);
+        assert_eq!(pick(&wins, Some(0), Some(0)), 1);
+        assert_eq!(pick(&wins, Some(2), Some(2)), 0);
     }
 
     #[test]
-    fn rapid_without_cursor_falls_back_to_priority() {
+    fn cycle_anchor_beats_cursor() {
+        let wins = [(false, true), (false, true), (false, true)];
+        assert_eq!(pick(&wins, Some(0), Some(2)), 0);
+    }
+
+    #[test]
+    fn without_anchor_falls_back_to_priority() {
         let wins = [(true, false), (false, true)];
-        assert_eq!(pick(&wins, None, true), 1);
+        assert_eq!(pick(&wins, None, None), 1);
     }
 
     #[test]
-    fn rapid_with_single_window_does_not_cycle() {
+    fn cycle_with_single_window_does_not_cycle() {
         let wins = [(false, true)];
-        assert_eq!(pick(&wins, Some(0), true), 0);
+        assert_eq!(pick(&wins, Some(0), Some(0)), 0);
     }
 
     #[test]
@@ -490,7 +569,7 @@ mod tests {
         // Cursor points at index 2 (also on active), but index 1 is the
         // first visible window on the active display.
         let wins = [(true, true), (false, true), (false, true)];
-        assert_eq!(pick(&wins, Some(2), false), 1);
+        assert_eq!(pick(&wins, Some(2), None), 1);
     }
 
     #[test]
@@ -498,13 +577,13 @@ mod tests {
         // No visible window on active; cursor (minimized, on active) wins
         // over the earlier minimized-on-active candidate.
         let wins = [(true, true), (true, true), (false, false)];
-        assert_eq!(pick(&wins, Some(1), false), 1);
+        assert_eq!(pick(&wins, Some(1), None), 1);
     }
 
     #[test]
     fn minimized_on_active_display_beats_offscreen_cursor() {
         let wins = [(false, false), (true, true)];
-        assert_eq!(pick(&wins, Some(0), false), 1);
+        assert_eq!(pick(&wins, Some(0), None), 1);
     }
 
     #[test]
@@ -512,19 +591,19 @@ mod tests {
         // Nothing on the active display at all; restore the cursor's window
         // where it was rather than the first visible one.
         let wins = [(false, false), (true, false)];
-        assert_eq!(pick(&wins, Some(1), false), 1);
+        assert_eq!(pick(&wins, Some(1), None), 1);
     }
 
     #[test]
     fn any_visible_window_when_no_cursor() {
         let wins = [(true, false), (false, false)];
-        assert_eq!(pick(&wins, None, false), 1);
+        assert_eq!(pick(&wins, None, None), 1);
     }
 
     #[test]
     fn defaults_to_first_window_when_all_minimized_off_display() {
         let wins = [(true, false), (true, false)];
-        assert_eq!(pick(&wins, None, false), 0);
+        assert_eq!(pick(&wins, None, None), 0);
     }
 
     // --- pick_minimize_idx ---

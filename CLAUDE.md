@@ -58,7 +58,7 @@ Summoner::summon(ident)   src/summoner.rs
 
 ## Key invariants
 
-- **`Summoner::summon` is the only path that mutates cycle state.** `is_rapid` requires the *previous* press to be the same hotkey — `Ctrl+1 → Ctrl+2 → Ctrl+1` does NOT cycle windows; it returns to the last raised window.
+- **`Summoner::summon` is the only path that mutates cycle state.** Two signals mean "cycle" (`cycle_anchor`): a rapid repeat of the same hotkey (anchor = cursor), or the app already being frontmost with its AX-focused window visible on the active display (anchor = that window, since the user may have clicked their way there). `Ctrl+1 → Ctrl+2 → Ctrl+1` does NOT cycle: the previous press was a different hotkey and the app isn't frontmost, so it returns to the last raised window. A minimized focused window never anchors — that's the hold-to-minimize "press to restore" path.
 - **Order of operations in `summon` matters.** Minimize the previous frontmost *before* raising the target, otherwise the transition flickers.
 - **App-not-running path is fire-and-forget.** Blocking on `launch_and_wait` (up to 5s) freezes subsequent hotkey presses. The first press launches; the second press does the cycle/focus work.
 - **Window identity = CGWindowID, not `AXUIElementRef`.** AX pointers are not stable across queries. `_AXUIElementGetWindow` is a private-but-stable symbol; see `src/window.rs`.
