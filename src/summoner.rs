@@ -1,6 +1,7 @@
 use crate::config::ParsedConfig;
 use crate::{app, screen, window};
 use anyhow::{Context, Result};
+use core_graphics::geometry::CGRect;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -135,24 +136,31 @@ impl Summoner {
 
         let pick = &wins[idx];
         let was_minimized = window::is_minimized(pick);
-        let target_display = screen::window_display(pick);
 
-        // Minimize the window we advanced from, before raising the pick:
-        // otherwise windows stack instead of swapping, and the order avoids
-        // pop-then-tuck flicker.
+        // A minimized window's frame doesn't reliably say where it will
+        // reappear (e.g. Ghostty tabs restore into the tab group's frame), so
+        // restore first and read the real frame. Every window minimized below
+        // is covered by the pick, so doing this before them can't flicker.
+        if was_minimized {
+            window::unminimize(pick);
+        }
+        let target_frame = window::frame(pick);
+
+        // Minimize the window we cycled away from when the pick covers it,
+        // so the two swap instead of stacking.
         if let Some(from) = cycle_from
             && self.hide_previous
             && from != idx
+            && let Some(tf) = target_frame
         {
-            let prev_win = &wins[from];
-            if !window::is_minimized(prev_win) {
-                window::minimize(prev_win);
+            let prev_win = std::slice::from_ref(&wins[from]);
+            if !covered_idxs(prev_win, tf, is_minimized, window::frame).is_empty() {
+                window::minimize(&prev_win[0]);
             }
         }
 
         // Only when surfacing a minimized window; picking a visible one is a
-        // plain focus switch. Minimize prev before raising target to avoid
-        // flicker.
+        // plain focus switch.
         if was_minimized
             && !was_active
             && self.hide_previous
@@ -170,55 +178,37 @@ impl Summoner {
                 .unwrap_or_default();
             if app::is_persistent_shell(&prev_bid, &prev_name) {
                 info!(prev_pid = frontmost_pid, "skip minimize: persistent shell");
-            } else if target_display.is_none() {
-                warn!(
-                    prev_pid = frontmost_pid,
-                    "skip minimize: target display unknown"
-                );
-            } else if let Some(prev_app_el) = window::AppEl::for_pid(frontmost_pid) {
-                let prev_wins = window::windows(&prev_app_el);
-                let target_disp = target_display.unwrap();
-                // Captured before minimizing so a later return restores the
-                // user's window rather than the stale cursor.
-                let user_active = prev_wins
-                    .iter()
-                    .find(|w| {
-                        !window::is_minimized(w)
-                            && screen::window_display(w) == Some(target_disp)
-                    })
-                    .and_then(|w| w.window_id());
-                let mut minimized = 0usize;
-                for w in &prev_wins {
-                    if window::is_minimized(w) {
-                        continue;
+            } else if let Some(tf) = target_frame {
+                if let Some(prev_app_el) = window::AppEl::for_pid(frontmost_pid) {
+                    let prev_wins = window::windows(&prev_app_el);
+                    let covered = covered_idxs(&prev_wins, tf, is_minimized, window::frame);
+                    // Captured before minimizing so a later return restores
+                    // the user's window rather than the stale cursor.
+                    let user_active = covered.first().and_then(|&i| prev_wins[i].window_id());
+                    for &i in &covered {
+                        window::minimize(&prev_wins[i]);
                     }
-                    if screen::window_display(w) != Some(target_disp) {
-                        continue;
+                    if let Some(id) = user_active {
+                        let prev_key = cursor_key(&prev_bid, &prev_name);
+                        self.cursor_entry(prev_key, now).last_window = Some(id);
                     }
-                    window::minimize(w);
-                    minimized += 1;
+                    info!(
+                        prev_pid = frontmost_pid,
+                        bundle = %prev_bid,
+                        total = prev_wins.len(),
+                        minimized = covered.len(),
+                        target_frame = ?tf,
+                        user_active = ?user_active,
+                        "minimized previous (covered by target)"
+                    );
+                } else {
+                    warn!(prev_pid = frontmost_pid, "minimize: no AX element for prev pid");
                 }
-                if let Some(id) = user_active {
-                    let prev_key = cursor_key(&prev_bid, &prev_name);
-                    self.cursor_entry(prev_key, now).last_window = Some(id);
-                }
-                info!(
-                    prev_pid = frontmost_pid,
-                    bundle = %prev_bid,
-                    total = prev_wins.len(),
-                    minimized,
-                    target_display = target_disp,
-                    user_active = ?user_active,
-                    "minimized previous (target-display scope)"
-                );
             } else {
-                warn!(prev_pid = frontmost_pid, "minimize: no AX element for prev pid");
+                warn!(prev_pid = frontmost_pid, "skip minimize: target frame unknown");
             }
         }
 
-        if was_minimized {
-            window::unminimize(pick);
-        }
         window::focus(pick);
         window::raise(pick);
         if !was_active {
@@ -244,7 +234,7 @@ impl Summoner {
             focused_idx = ?focused_idx,
             cycle_from = ?cycle_from,
             was_minimized,
-            target_display = ?target_display,
+            target_frame = ?target_frame,
             had_last = last_idx.is_some(),
             "summoned"
         );
@@ -359,6 +349,20 @@ fn pick_minimize_idx<W>(
 ) -> Option<usize> {
     wins.iter()
         .position(|w| !is_minimized(w) && on_active_display(w))
+}
+
+/// Non-minimized windows whose frame overlaps `target`, in enumeration order.
+fn covered_idxs<W>(
+    wins: &[W],
+    target: CGRect,
+    is_minimized: impl Fn(&W) -> bool,
+    frame: impl Fn(&W) -> Option<CGRect>,
+) -> Vec<usize> {
+    wins.iter()
+        .enumerate()
+        .filter(|(_, w)| !is_minimized(w) && frame(w).is_some_and(|f| screen::intersects(f, target)))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 fn cursor_key(bundle_id: &str, name: &str) -> String {
@@ -573,6 +577,67 @@ mod tests {
     #[test]
     fn minimize_does_nothing_without_windows() {
         assert_eq!(pick_min(&[]), None);
+    }
+
+    // --- covered_idxs ---
+
+    use core_graphics::geometry::{CGPoint, CGSize};
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h))
+    }
+
+    /// Windows modelled as (is_minimized, frame) tuples.
+    fn covered(wins: &[(bool, Option<CGRect>)], target: CGRect) -> Vec<usize> {
+        covered_idxs(wins, target, |w| w.0, |w| w.1)
+    }
+
+    #[test]
+    fn covered_returns_overlapping_visible_windows_in_order() {
+        let target = rect(0.0, 0.0, 800.0, 600.0);
+        let wins = [
+            (false, Some(rect(100.0, 100.0, 400.0, 400.0))),
+            (false, Some(rect(2000.0, 0.0, 400.0, 400.0))),
+            (false, Some(rect(700.0, 500.0, 400.0, 400.0))),
+        ];
+        assert_eq!(covered(&wins, target), vec![0, 2]);
+    }
+
+    #[test]
+    fn covered_skips_minimized_windows_even_when_overlapping() {
+        let target = rect(0.0, 0.0, 800.0, 600.0);
+        let wins = [(true, Some(target)), (false, Some(target))];
+        assert_eq!(covered(&wins, target), vec![1]);
+    }
+
+    #[test]
+    fn covered_skips_windows_without_a_frame() {
+        let target = rect(0.0, 0.0, 800.0, 600.0);
+        let wins = [(false, None), (false, Some(target))];
+        assert_eq!(covered(&wins, target), vec![1]);
+    }
+
+    #[test]
+    fn covered_ignores_windows_on_another_display() {
+        // Target restored on the built-in screen; prev app lives on the LG to its right.
+        let target = rect(0.0, 0.0, 1728.0, 1117.0);
+        let wins = [
+            (false, Some(rect(1728.0, 0.0, 2560.0, 1440.0))),
+            (false, Some(rect(1800.0, 50.0, 1200.0, 900.0))),
+        ];
+        assert_eq!(covered(&wins, target), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn covered_ignores_side_by_side_tile() {
+        let target = rect(0.0, 0.0, 1280.0, 1440.0);
+        let wins = [(false, Some(rect(1280.0, 0.0, 1280.0, 1440.0)))];
+        assert_eq!(covered(&wins, target), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn covered_is_empty_without_windows() {
+        assert_eq!(covered(&[], rect(0.0, 0.0, 10.0, 10.0)), Vec::<usize>::new());
     }
 
     // --- Summoner::new ---
